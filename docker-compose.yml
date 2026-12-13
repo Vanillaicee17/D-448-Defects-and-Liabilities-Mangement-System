@@ -1,41 +1,55 @@
+# Copy .env.example to .env and fill in the secrets before running `docker compose up`.
 services:
-
   db:
-    image: postgres:15
-    container_name: postgres_db
-    restart: always
+    image: postgres:16-alpine
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: defect_management
+      POSTGRES_USER: ${POSTGRES_USER:-d448}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-defect_management}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432" # localhost only, not exposed to the network
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      retries: 10
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    # No published ports: only the backend reaches it on the internal network.
 
   backend:
     build: .
-    container_name: fastapi_backend
+    restart: unless-stopped
     depends_on:
-      - db
+      db:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    env_file: .env
     environment:
-      DATABASE_URL: postgresql://postgres:postgres@db:5432/defect_management
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-d448}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-defect_management}
+      OLLAMA_HOST: http://ollama:11434
     ports:
-      - "8000:8000"
-    volumes:
-      - .:/app
+      - "127.0.0.1:8000:8000"
+
   pgadmin:
     image: dpage/pgadmin4
-    container_name: pgadmin
-    restart: always
+    profiles: ["tools"] # opt-in: docker compose --profile tools up
     environment:
-      PGADMIN_DEFAULT_EMAIL: admin@admin.com
-      PGADMIN_DEFAULT_PASSWORD: admin
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:?Set PGADMIN_EMAIL in .env}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:?Set PGADMIN_PASSWORD in .env}
     ports:
-      - "5050:80"
+      - "127.0.0.1:5050:80"
     volumes:
       - pgadmin_data:/var/lib/pgadmin
 
 volumes:
   postgres_data:
   pgadmin_data:
+  ollama_data:

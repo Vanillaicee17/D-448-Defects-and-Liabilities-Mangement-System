@@ -1,17 +1,17 @@
-from sqlalchemy import Column, Integer, String, ForeignKey
+from sqlalchemy import Column, ForeignKey, Integer, String
 from sqlalchemy.orm import relationship
-from db.base_class import Base
+
+from app.db.base_class import Base
 
 
 class Equipment(Base):
     __tablename__ = "equipment"
 
     equipment_id = Column(Integer, primary_key=True, index=True)
-    equipment_type_id = Column(
-        Integer, ForeignKey("equipment_master.equipment_type_id"))
+    equipment_type_id = Column(Integer, ForeignKey("equipment_master.equipment_type_id"), nullable=False)
 
-    vessel_id = Column(Integer, ForeignKey("vessel.vessel_id"))
-    vendor_id = Column(Integer, ForeignKey("vendor.vendor_id"))
+    vessel_id = Column(Integer, ForeignKey("vessel.vessel_id"), nullable=False, index=True)
+    vendor_id = Column(Integer, ForeignKey("vendor.vendor_id"), nullable=False)
     serial_no = Column(String(100))
 
     vessel = relationship("Vessel")

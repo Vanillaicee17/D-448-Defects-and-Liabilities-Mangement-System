@@ -2,17 +2,17 @@
 
 ## 1. Project Overview
 
-Defect Management System is a FastAPI backend for tracking vessel equipment defects during a guarantee or warranty workflow. It is built for administrators, guarantee department users, overseeing teams, and vendors who need to register vessels and equipment, report defects, assign work to vendors, update defect status, and preserve an audit history of defect activity.
+Defect Management System is a FastAPI backend with a Next.js frontend for tracking vessel equipment defects during a guarantee or warranty workflow. It is built for administrators, guarantee department users, overseeing teams, and vendors who need to register vessels and equipment, report defects, assign work to vendors, update defect status, and preserve an audit history of defect activity.
 
 Key value propositions:
 
-- Role-based access control for Admin, GuaranteeDept, OverseeingTeam, and Vendor users.
-- Vessel, vendor, equipment, and defect management through REST APIs.
-- JWT-based authentication with access and refresh tokens.
-- Automatic database table creation and seed data for roles and an initial admin account.
-- Defect history logging for creation, vendor assignment, and status changes.
-- In-progress feature branch work for OCR/LLM-based defect ingestion from PDFs, emails, and forms.
-- In-progress feature branch work for an MCP server that answers database questions through guarded natural-language-to-SQL queries.
+- Role-based access control for Admin, GuaranteeDept, OverseeingTeam, and Vendor users, with object-level (per-organisation / per-vendor) authorization on every read.
+- Vessel, vendor, equipment, and defect management through REST APIs and a role-aware web UI.
+- A defect lifecycle state machine with per-role transitions and a full audit history.
+- JWT-based authentication with access and refresh tokens, login rate limiting, and bcrypt password hashing.
+- OCR + LLM defect ingestion from PDFs, emails, and forms, with prompt-injection hardening, a hallucination (grounding) check, computed confidence, and mandatory human review.
+- Natural-language querying: an LLM maps questions to allow-listed, permission-scoped query tools (no model-written SQL), exposed both as a REST endpoint and as an MCP server.
+- An automated pytest suite and CI security gates that fail the build.
 
 ## 2. Table of Contents
 
@@ -30,47 +30,47 @@ Key value propositions:
 - [12. Infrastructure & IaC](#12-infrastructure--iac)
 - [13. Observability](#13-observability)
 - [14. Security & Compliance](#14-security--compliance)
-- [15. Contributing](#15-contributing)
-- [16. Changelog & Versioning](#16-changelog--versioning)
-- [17. License](#17-license)
 
 ## 3. High-Level Architecture
 
-The project is a containerized monolithic REST API. FastAPI exposes the HTTP interface, Pydantic schemas validate request and response payloads, SQLAlchemy models map domain entities to PostgreSQL tables, and Docker Compose runs the backend, PostgreSQL, and pgAdmin for local development.
+The project is a containerized monolithic REST API with a separate Next.js frontend. FastAPI exposes the HTTP interface, Pydantic schemas validate request and response payloads, SQLAlchemy models map domain entities to PostgreSQL tables, and a local Ollama instance provides the LLM for document extraction and natural-language querying. The frontend talks to the API only through its own server-side proxy (backend-for-frontend), which keeps JWTs in httpOnly cookies.
 
 ```mermaid
 flowchart TD
-    Client["API client / Swagger UI"] -->|HTTP + Bearer JWT| FastAPI["FastAPI application"]
+    Browser["Browser (Next.js UI)"] -->|same-origin, httpOnly cookies| BFF["Next.js BFF proxy /api/backend"]
+    BFF -->|HTTP + Bearer JWT| FastAPI["FastAPI application"]
+    MCPClient["MCP client (Claude Desktop / Code)"] -->|stdio| MCP["app/mcp_server.py"]
     FastAPI --> Routers["app/api routers"]
-    Routers --> Auth["app/core auth and security"]
+    Routers --> Auth["app/core auth, RBAC, object-level access"]
     Routers --> Schemas["app/schemas Pydantic contracts"]
-    Routers --> Services["app/services business helpers"]
-    Routers --> Models["app/models SQLAlchemy ORM"]
-    Services --> Models
+    Routers --> Services["app/services workflow, ingestion, query tools"]
+    MCP --> Services
+    Services --> Auth
+    Services --> Models["app/models SQLAlchemy ORM"]
+    Services --> Ollama["Ollama (local LLM)"]
     Models --> DB[("PostgreSQL defect_management")]
-    FastAPI --> Seed["Startup seed: roles and admin"]
+    FastAPI --> Seed["Startup seed: roles and optional bootstrap admin"]
     Seed --> DB
-    PgAdmin["pgAdmin"] --> DB
 ```
 
 Layer mapping:
 
 | Layer | Directories / files | Responsibility |
 | --- | --- | --- |
-| Presentation / interface | `app/api/`, `app/main.py` | REST routes, application startup, router registration |
-| Business logic | `app/services/`, selected checks in `app/api/` | Defect history logging, role-gated workflow rules |
-| Auth and security | `app/core/` | JWT creation/validation, password hashing, role requirements |
+| Frontend | `dnlmanage-frontend/` | Role-aware UI, BFF proxy, session cookies |
+| Presentation / interface | `app/api/`, `app/main.py`, `app/mcp_server.py` | REST routes, MCP tools, middleware, error handling |
+| Business logic | `app/services/` | Defect workflow, history logging, ingestion pipeline, query tools and assistant |
+| Auth and security | `app/core/` | Config, JWT, password hashing, role checks, object-level access, rate limiting |
 | Data access | `app/models/`, `app/db/` | SQLAlchemy models, engine/session management, seed data |
-| Infrastructure | `Dockerfile`, `docker-compose.yml`, `.github/workflows/pipeline.yml` | Container build, local service orchestration, CI security pipeline |
+| Infrastructure | `Dockerfile`, `docker-compose.yml`, `.github/workflows/pipeline.yml` | Container build, local service orchestration, CI pipeline |
 
 External systems and third-party services:
 
-- PostgreSQL 15, provided by Docker Compose.
-- pgAdmin 4, provided by Docker Compose for database inspection.
-- GitHub Actions for CI security checks.
-- Safety, pip-audit, Bandit, Gitleaks, Docker Scout, Trivy, and OWASP ZAP in CI.
-- In `feature/defect-ingestion-system`: Ollama, EasyOCR, Tesseract OCR, OpenCV, pypdf, pdf2image, Pillow, and NumPy are referenced by source files.
-- In `feature/mcp-server`: Ollama is added through Docker Compose and used by the natural-language-to-SQL service.
+- PostgreSQL 16, provided by Docker Compose.
+- Ollama (local LLM runtime; documents never leave the host), provided by Docker Compose.
+- EasyOCR, Tesseract OCR, OpenCV, pypdf, and pdf2image/Poppler for document text extraction.
+- pgAdmin 4 (opt-in Compose profile) for database inspection.
+- GitHub Actions for CI: pytest, Bandit, pip-audit, Gitleaks, Trivy, Docker Scout, Safety, and OWASP ZAP.
 - No third-party business APIs or cloud services are referenced in the source code.
 
 ## 4. Repository Structure
@@ -79,195 +79,154 @@ External systems and third-party services:
 .
 ├── .github/
 │   └── workflows/
-│       └── pipeline.yml          # GitHub Actions DevSecOps pipeline
+│       └── pipeline.yml          # GitHub Actions tests + DevSecOps pipeline
 ├── app/
-│   ├── api/                      # FastAPI route modules
-│   ├── core/                     # JWT auth, password hashing, role checks
+│   ├── api/                      # FastAPI route modules (incl. ingestion, assistant)
+│   ├── core/                     # Config, JWT auth, RBAC, object-level access, rate limiting
 │   ├── db/                       # SQLAlchemy base, session, dependency, seed data
-│   ├── mcp/                      # Present on feature/mcp-server; draft MCP server modules
 │   ├── models/                   # SQLAlchemy ORM table definitions
 │   ├── schemas/                  # Pydantic request/response contracts
-│   ├── services/                 # Reusable business helpers; feature branch adds ingestion services
+│   ├── services/                 # Workflow, history, query tools/assistant, ingestion pipeline
 │   ├── init_db.py                # Manual table-creation helper
-│   └── main.py                   # FastAPI application entry point
-├── venv/                         # Local virtual environment; not application source
-├── .env                          # Local environment variables; currently contains secrets
-├── .gitignore                    # Git ignore rules
-├── Dockerfile                    # Backend container image definition
-├── docker-compose.yml            # Local PostgreSQL, backend, and pgAdmin stack
-└── requirements.txt              # Python runtime dependencies
+│   ├── main.py                   # FastAPI application entry point
+│   └── mcp_server.py             # MCP server (stdio) exposing read-only query tools
+├── dnlmanage-frontend/           # Next.js UI and BFF proxy
+├── scripts/
+│   └── seed_demo.py              # Demo data for local use (refuses to run in production)
+├── tests/                        # pytest suite
+├── .env.example                  # Documented environment variables (no real values)
+├── Dockerfile                    # Backend container image (non-root)
+├── docker-compose.yml            # PostgreSQL, Ollama, backend, optional pgAdmin
+├── requirements.txt              # Core runtime dependencies
+├── requirements-ocr.txt          # OCR stack for scanned PDFs (heavy; PyTorch)
+└── requirements-dev.txt          # Test dependencies
 ```
 
 Significant source directories:
 
-- `app/api/`: Route handlers for authentication, users, vessels, vendors, equipment, defects, and assignments.
-- `app/models/`: Database schema expressed as SQLAlchemy ORM classes.
-- `app/schemas/`: Pydantic models that define accepted request bodies and serialized responses.
-- `app/core/`: Cross-cutting auth and password security helpers.
-- `app/db/`: Database connection setup, request-scoped session dependency, and startup seed logic.
-- `app/services/`: Shared defect-history logging.
-- `app/services/ingestion/`: Present on `feature/defect-ingestion-system`; draft OCR, PDF, and LLM extraction services.
-- `app/mcp/`: Present on `feature/mcp-server`; draft MCP server package with SQL generation, validation, schema inspection, and query execution helpers.
+- `app/api/`: Route handlers for authentication, users, vessels, vendors, equipment, defects, assignments, ingestion, and the query assistant.
+- `app/core/access.py`: Scoped queries that enforce object-level authorization for the REST API, the assistant, and the MCP server alike.
+- `app/services/defect_workflow.py`: Defect status state machine.
+- `app/services/ingestion/`: PDF handling, OCR, LLM extraction, and orchestration.
+- `app/services/query_tools.py` / `query_assistant.py`: Allow-listed read-only query tools and the LLM tool-calling assistant.
+- `dnlmanage-frontend/`: Next.js application; see its README for the frontend security design.
 
 ## 5. Core Functionality
 
 ### Authentication and Authorization
 
-Implemented in `app/api/auth.py`, `app/core/auth.py`, and `app/core/security.py`.
+Implemented in `app/api/auth.py`, `app/core/auth.py`, `app/core/security.py`, `app/core/access.py`, and `app/core/rate_limit.py`.
 
-Users log in with email and password. Passwords are verified with bcrypt via Passlib. Successful login returns an access token and refresh token. Protected endpoints use HTTP Bearer authentication and role checks through `get_current_user()` and `required_roles()`.
+Users log in with email and password. Passwords are hashed with bcrypt (used directly; Passlib is unmaintained). Successful login returns an access token and a refresh token signed with PyJWT (algorithm pinned to HS256, required claims enforced). Tokens carry only the user id; role and organisation are re-read from the database on every request, so role changes and deletions take effect immediately. Protected endpoints use HTTP Bearer authentication and role checks through `get_current_user()` and `required_roles()`; unknown role names in `required_roles()` fail at import time.
+
+Object-level authorization: every defect, vessel, and equipment read goes through scoped queries in `app/core/access.py`. GuaranteeDept sees all records, OverseeingTeam sees records for vessels of its own organisation, Vendor users see only defects assigned to their vendor company, and any other role is denied. Records outside the caller's scope return `404`, so IDs cannot be enumerated.
+
+Login is rate-limited per account and per IP, and response timing is the same whether or not the email exists.
 
 Visible limitations:
 
-- `SECRET_KEY` is loaded directly from environment variables; there is no dedicated secrets manager integration.
-- Token expiry values are hardcoded: 60 minutes for access tokens and 7 days for refresh tokens.
-- `get_current_user()` catches all exceptions broadly and returns a generic `401`.
+- The login rate limiter is in-process; use a shared store (e.g. Redis) when running multiple workers or replicas.
+- There is no token revocation list; refresh tokens stay valid until expiry unless the user is deleted.
+- No secrets manager integration; `SECRET_KEY` comes from the environment (the app refuses to start if it is missing or shorter than 32 characters).
 
 ### User and Role Management
 
 Implemented in `app/api/user.py`, `app/models/user.py`, `app/models/role.py`, `app/schemas/user.py`, and `app/db/seed.py`.
 
-The application seeds four roles: `Admin`, `GuaranteeDept`, `OverseeingTeam`, and `Vendor`. It also seeds an initial admin account. Admin users can create, retrieve, update, and delete users.
-
-Visible limitations:
-
-- There is no endpoint to list all users.
-- There is no endpoint to list roles.
-- `organisation` is unique on the `users` table, which may prevent multiple users from belonging to the same organisation.
+The application seeds four roles: `Admin`, `GuaranteeDept`, `OverseeingTeam`, and `Vendor`. A bootstrap admin is created only when `ADMIN_EMAIL` and `ADMIN_PASSWORD` are set; there are no hard-coded credentials. Admin users can list, create, retrieve, update, and delete users, and list roles. Passwords must be 12–72 bytes and contain at least three character classes. Users with the `Vendor` role must be linked to a vendor company (`vendor_id`); other roles may not be. Admins cannot change their own role or delete themselves.
 
 ### Vessel Management
 
 Implemented in `app/api/vessel.py`, `app/models/vessel.py`, and `app/schemas/vessel.py`.
 
-Guarantee department users can create vessels. Guarantee department users can view all vessels; overseeing teams can view vessels for their own organisation. Vessel creation validates that the guarantee period date is not before the delivery date.
+Guarantee department users can create vessels. Guarantee department users can view all vessels; overseeing teams can view vessels for their own organisation (list and detail). Vessel creation validates that the guarantee period date is not before the delivery date.
 
 Visible limitations:
 
-- `create_vessel()` does not set the `name` column even though `models.vessel.Vessel` defines it.
-- One route checks for role name `Overseeing Team`, but seeded roles use `OverseeingTeam`.
+- `create_vessel()` does not set the `name` column even though `models.vessel.Vessel` defines it; `series_name` is used as the display name.
 
 ### Vendor Management
 
 Implemented in `app/api/vendor.py`, `app/models/vendor.py`, and `app/schemas/vendor.py`.
 
-Admin and guarantee department users can create and update vendor master records. Admin, guarantee department, and overseeing team users can read vendor records. Admin users can delete vendors.
+Admin and guarantee department users can create and update vendor master records. Admin, guarantee department, and overseeing team users can read vendor records. Admin users can delete vendors. Vendor login accounts are `User` rows with role `Vendor` linked to a vendor master record through `users.vendor_id`, so equipment, assignments, and vendor users all reference the same vendor company.
 
 Visible limitations:
 
-- The vendor master table is separate from vendor login accounts. Defect assignment uses a `User` with role `Vendor`, while equipment links to the `vendor` master table.
 - `created_at` exists on the vendor model but is not set during vendor creation.
 
 ### Equipment Management
 
 Implemented in `app/api/equipment.py`, `app/models/equipment.py`, `app/models/equipment_master.py`, and `app/schemas/equipment.py`.
 
-Equipment is split into equipment types (`equipment_master`) and installed equipment instances (`equipment`). Guarantee department users can create equipment types and equipment records. Equipment records link a vessel, a vendor master record, an equipment type, and a serial number.
-
-Visible limitations:
-
-- Read access for equipment is limited to GuaranteeDept and OverseeingTeam.
-- Equipment list endpoints do not filter by overseeing team organisation.
+Equipment is split into equipment types (`equipment_master`) and installed equipment instances (`equipment`). Admin and guarantee department users can create equipment types; guarantee department users can create equipment records. Equipment records link a vessel, a vendor master record, an equipment type, and a serial number. Equipment lists are scoped to the overseeing team's organisation.
 
 ### Defect Management
 
-Implemented in `app/api/defect.py`, `app/models/defect.py`, `app/schemas/defect.py`, and `app/services/history_logger.py`.
+Implemented in `app/api/defect.py`, `app/models/defect.py`, `app/schemas/defect.py`, `app/services/defect_workflow.py`, and `app/services/history_logger.py`.
 
-Overseeing team users create defects against equipment on vessels in their organisation. Defects start with status `OPEN`. Defect reads are role-scoped: GuaranteeDept sees all, OverseeingTeam sees organisation-scoped records, and Vendor sees only assigned defects. Status updates are role-gated:
+Overseeing team users create defects against equipment on vessels in their organisation. Defects start with status `OPEN`. Defect reads are role-scoped as described above. Status values are an enum, and every status change must be a valid transition performed by the right role:
 
-- `ASSIGNED`: GuaranteeDept only.
-- `IN_PROGRESS`, `RESOLVED`: Vendor only.
-- `ACCEPTED`, `REJECTED`, `CLOSED`: GuaranteeDept only.
+| From | To | Role |
+| --- | --- | --- |
+| `OPEN` | `ASSIGNED` | GuaranteeDept, only via `POST /assignments/` |
+| `ASSIGNED` | `IN_PROGRESS` | Vendor (assigned company only) |
+| `IN_PROGRESS` | `RESOLVED` | Vendor (assigned company only) |
+| `RESOLVED` | `ACCEPTED` or `REJECTED` | GuaranteeDept |
+| `REJECTED` | `IN_PROGRESS` | Vendor (assigned company only) |
+| `ACCEPTED` | `CLOSED` | GuaranteeDept |
+
+Invalid transitions return `409`; a valid transition by the wrong role returns `403`.
 
 Visible limitations:
 
-- Accepted statuses are not constrained with an enum.
-- The status transition rules check role permissions but do not enforce a strict state machine.
-- `cost_to_shipyard` and `date_of_liquidation` exist in the model but are not exposed in create/update schemas.
+- `cost_to_shipyard` and `date_of_liquidation` exist in the model and are returned in responses but cannot yet be set through the API.
 
 ### Vendor Assignment and History
 
 Implemented in `app/api/defect_assignment.py`, `app/models/vendor_assignment.py`, `app/models/defect_history.py`, `app/schemas/defect_assignment.py`, `app/schemas/defect_history.py`, and `app/services/history_logger.py`.
 
-Guarantee department users assign an `OPEN` defect to a user whose role is `Vendor`. Assignment changes the defect status to `ASSIGNED` and logs both vendor assignment and status update history events.
+Guarantee department users assign an `OPEN` defect to a vendor company. Assignment locks the defect row, changes the defect status to `ASSIGNED`, records `vessel_id` and `assignment_date`, and logs both vendor assignment and status update history events. A unique constraint on `vendor_assignment.defect_id` prevents double assignment.
 
 Visible limitations:
 
-- The router prefix is misspelled as `/assigments`.
-- The list-all-assignments endpoint checks for `Guarantee Dept`, but seeded roles use `GuaranteeDept`.
-- `VendorAssignment.assignment_date`, `status`, and `vessel_id` are defined in the model but not set by the assignment endpoint.
+- `VendorAssignment.status` is defined in the model but not set; the defect's own status is the source of truth.
 
-### In-Progress Feature Branch: Defect Ingestion System
+### Defect Ingestion (OCR + LLM)
 
-Branch: `feature/defect-ingestion-system`.
+Implemented in `app/api/ingestion.py`, `app/schemas/ingestion.py`, and `app/services/ingestion/`.
 
-This branch adds the start of an ingestion pipeline intended to accept defect reports from PDFs, emails, and structured forms, extract text, and convert that text into structured defect-report data with an offline LLM.
+Overseeing team and guarantee department users can submit a defect report as a PDF upload, an email (subject, body, optional base64 PDF attachments), or a structured form. Digital PDFs are read with `pypdf`; scanned PDFs are rasterised and read with EasyOCR, falling back to Tesseract when confidence is low. A local Ollama model (`llama3.1:8b` by default) extracts a structured guarantee-defect report.
 
-Files added or changed on the branch:
+AI safeguards:
 
-- `app/services/ingestion/pdf_handler.py`: Detects digital PDFs, extracts embedded text with `pypdf`, and falls back to OCR for scanned PDFs.
-- `app/services/ingestion/ocr_service.py`: Uses EasyOCR as the primary OCR engine and Tesseract as a fallback when confidence is low.
-- `app/services/ingestion/llm_service.py`: Uses Ollama with `llama3:8b-instruct-q4_K_M` to extract structured JSON from raw defect-report text.
-- `app/services/ingestion/orchestrator.py`: Added but currently empty.
-- `app/api/ingestion.py`: Added but currently empty.
-- `app/schemas/ingestion.py`: Currently contains the draft ingestion API routes and request schemas.
-- `app/main.py`: Imports and includes an `ingestion` router.
-- `app/models/vendor_assignment.py`: Adds another `vendor_id` column in the branch diff, which conflicts with the existing `vendor_id` column already present on `main`.
+- **Prompt-injection hardening:** the document is fenced as untrusted data, fence tags inside it are neutralised, and the system prompt forbids following instructions inside the document.
+- **Constrained output:** decoding is constrained to the `DefectExtraction` JSON schema, then validated with Pydantic. Values are sanitised (scalars coerced to strings, control characters stripped, lengths capped).
+- **Grounding check:** every extracted value must appear in the source text; values that don't are dropped as likely hallucinations and reported in `warnings`.
+- **Computed confidence:** 40% text-extraction quality plus 60% coverage of key fields, minus a penalty per dropped field. The model's self-reported confidence is never used.
+- **Human in the loop:** results are drafts with status `success`, `needs_review`, or `failed`. Nothing is persisted; in the UI the user reviews the fields, links the vessel and equipment, and then creates the defect.
+- **Resource limits:** upload size, page count, page pixel area, attachment count, OCR timeout, and concurrent jobs are bounded; magic bytes are checked; blocking work runs off the event loop.
 
-Intended draft endpoints from the branch:
+### Natural-Language Query Assistant and MCP Server
 
-- `POST /ingestion/pdf`: Accepts a PDF upload and processes it through the ingestion orchestrator.
-- `POST /ingestion/email`: Accepts an email subject, body, and optional base64 PDF attachments.
-- `POST /ingestion/form`: Accepts structured form data.
+Implemented in `app/services/query_tools.py`, `app/services/query_assistant.py`, `app/api/assistant.py`, and `app/mcp_server.py`.
 
-Visible limitations before merge:
+Five read-only tools are available: `list_defects`, `get_defect`, `defect_stats`, `list_vessels`, and `expiring_guarantees`. Each is a fixed ORM query with a strict argument schema (`extra="forbid"`, bounded limits, escaped `LIKE` wildcards) that starts from the caller's scoped query, so it can only return what that user could see through REST.
 
-- The branch references `IngestionOrchestrator`, but `app/services/ingestion/orchestrator.py` is empty.
-- `app/main.py` imports `ingestion` from `api`, but `app/api/ingestion.py` is empty while route code currently lives in `app/schemas/ingestion.py`.
-- `llm_service.py` imports `DefectExtraction` from `app.schemas.ingestion`, but that schema is not defined in the branch version of `app/schemas/ingestion.py`.
-- New dependencies such as `ollama`, `easyocr`, `pytesseract`, `opencv-python`, `pypdf`, `pdf2image`, `Pillow`, and `numpy` are referenced in code but are not added to `requirements.txt`.
-- Tesseract and Poppler system binaries may be required at runtime for OCR/PDF conversion, but they are not installed in the Dockerfile.
-- The branch does not yet persist extracted defect data into the existing `defect` tables.
+- `POST /assistant/query`: an LLM with tool calling maps the question to exactly one allow-listed tool call. Arguments are validated, the tool runs with the caller's permissions, and the structured result is returned as is. The model never writes SQL and never paraphrases numbers.
+- `python -m app.mcp_server`: exposes the same tools to MCP clients over stdio, annotated as read-only. The server acts as the user who owns `D448_API_TOKEN`, re-verifying the token on every call.
 
-### In-Progress Feature Branch: MCP Server
+> This replaces the natural-language-to-SQL approach drafted on `feature/mcp-server` (LLM-generated SQL behind a keyword guard, no per-user authorization). That branch has not been merged.
 
-Branch: `feature/mcp-server`.
+### Web Frontend
 
-This branch adds the start of a Model Context Protocol-style server intended to let an AI assistant answer questions about the defect-management database. The visible design is a guarded natural-language-to-SQL flow: inspect the live PostgreSQL schema, ask a local Ollama SQL model to generate a `SELECT` query, validate the SQL, and execute it against the database.
+Implemented in `dnlmanage-frontend/` (Next.js 16, React 19, Tailwind 4).
 
-Files added or changed on the branch:
-
-- `app/mcp/server.py`: Added but currently empty.
-- `app/mcp/tools/query_tool.py`: Added but currently empty.
-- `app/mcp/services/schema.py`: Uses SQLAlchemy inspection to list database tables and columns.
-- `app/mcp/services/nl_to_sql.py`: Sends schema context and the user question to Ollama, using `sqlcoder:7b` by default.
-- `app/mcp/services/sql_guard.py`: Rejects non-`SELECT` statements and forbidden SQL operations such as `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, and `TRUNCATE`.
-- `app/mcp/services/query_executor.py`: Executes validated SQL through SQLAlchemy and returns result rows as dictionaries.
-- `docker-compose.yml`: Adds an `mcp` service on port `8001` and an `ollama` service on port `11434`, plus an `ollama_data` volume.
-
-Intended draft flow from the branch:
-
-1. A user asks a natural-language question about the defect database.
-2. The MCP service reads the current PostgreSQL schema.
-3. Ollama generates a SQL query using the configured model.
-4. The SQL guard allows only `SELECT` queries and appends `LIMIT 100` if missing.
-5. The query executor runs the SQL and returns rows.
-
-Visible limitations before merge:
-
-- `app/mcp/server.py` is empty, so there is no runnable MCP server entrypoint yet.
-- `app/mcp/tools/query_tool.py` is empty, so no MCP tool is registered yet.
-- `requests` and `sqlparse` are imported in the branch but are not added to `requirements.txt`.
-- The Compose service runs `python -m app.mcp.server`, but that module currently has no server implementation.
-- The SQL guard blocks obvious write operations but does not parse SQL deeply enough to be treated as a complete database sandbox.
-- There is no authentication, authorization, audit logging, rate limiting, or row-level access control visible for MCP database queries yet.
+Role-aware pages: dashboard, defects list and detail (workflow actions, vendor assignment, history timeline), AI-assisted defect reporting with review, vessels, equipment, vendors, user administration, and the AI assistant. The browser never sees JWTs: login sets httpOnly `SameSite=Strict` cookies, and the BFF proxy adds the bearer token server-side, refreshes expired access tokens, checks `Origin` on mutating requests, and only proxies an allow-list of API areas.
 
 ## 6. Data Pipelines & Data Flow
 
-On `main`, no batch, streaming, ETL, ELT, ML, queue-based, or event-driven data pipelines are implemented. Data flow is synchronous request/response REST traffic backed by PostgreSQL.
-
-The `feature/defect-ingestion-system` branch introduces a draft manual ingestion pipeline. It is not complete enough to run end-to-end yet, but the intended flow is visible in the added services.
-
-The `feature/mcp-server` branch introduces a draft query-answering data flow from a natural-language question to a guarded SQL query. It is not complete enough to run as an MCP server yet because the server and tool registration files are empty.
+No batch, streaming, ETL, ELT, queue-based, or event-driven data pipelines are implemented. Data flow is synchronous request/response REST traffic backed by PostgreSQL, plus on-demand document ingestion and LLM calls.
 
 Primary application data flow:
 
@@ -278,110 +237,110 @@ flowchart LR
     CreateDefect --> Validate["Vessel, equipment, organisation validation"]
     Validate --> Defect[("defect table")]
     CreateDefect --> History1[("defect_history CREATED")]
-    Token --> Assign["POST /assigments/"]
+    Token --> Assign["POST /assignments/"]
     Assign --> Assignment[("vendor_assignment table")]
     Assign --> StatusAssigned["defect.status = ASSIGNED"]
     Assign --> History2[("defect_history VENDOR_ASSIGNED / STATUS_UPDATE")]
     Token --> UpdateStatus["PATCH /defects/{id}/status"]
-    UpdateStatus --> StatusChange[("defect table")]
-    UpdateStatus --> History3[("defect_history STATUS_UPDATE")]
+    UpdateStatus --> Workflow{"Valid transition for role?"}
+    Workflow -->|Yes| StatusChange[("defect table")]
+    Workflow -->|Yes| History3[("defect_history STATUS_UPDATE")]
+    Workflow -->|No| Reject["409 / 403"]
 ```
 
-Draft ingestion pipeline on `feature/defect-ingestion-system`:
+Ingestion pipeline:
 
-| Pipeline | Source | Transformations | Sink | Trigger | SLA / throughput |
+| Pipeline | Source | Transformations | Sink | Trigger | Limits |
 | --- | --- | --- | --- | --- | --- |
-| PDF defect ingestion | Uploaded PDF | Digital text extraction with `pypdf`; scanned PDF conversion with `pdf2image`; OCR with EasyOCR and Tesseract fallback; planned LLM extraction with Ollama | Currently returns extracted/structured data; no database write implemented | Manual REST call to `POST /ingestion/pdf` | Not specified |
-| Email defect ingestion | Email subject/body and optional base64 PDF attachments | Planned orchestrator processing of body and attachments | Currently draft API only; no persistence shown | Manual REST call to `POST /ingestion/email` | Not specified |
-| Form defect ingestion | Structured JSON form payload | Planned orchestrator processing | Currently draft API only; no persistence shown | Manual REST call to `POST /ingestion/form` | Not specified |
-
-Most critical draft ingestion flow:
+| PDF defect ingestion | Uploaded PDF | `pypdf` text extraction; scanned PDFs via `pdf2image` + EasyOCR / Tesseract; Ollama extraction; grounding check; confidence | Draft returned to caller for human review; no database write | `POST /ingestion/pdf` | `MAX_UPLOAD_MB`, `MAX_PDF_PAGES`, page pixel area, `OCR_TIMEOUT_S`, `MAX_CONCURRENT_INGESTIONS` |
+| Email defect ingestion | Subject, body, base64 PDF attachments | Attachments as above; combined text through Ollama extraction | Draft for review | `POST /ingestion/email` | `MAX_EMAIL_ATTACHMENTS`, per-attachment size |
+| Form defect ingestion | Structured JSON payload | Schema validation only (no OCR/LLM) | Validated draft | `POST /ingestion/form` | Field length limits |
 
 ```mermaid
 flowchart LR
-    Upload["POST /ingestion/pdf"] --> PDF["PDFHandler"]
-    PDF --> Digital["pypdf text extraction"]
+    Upload["POST /ingestion/pdf"] --> Checks["Size, magic bytes, page count, encryption"]
+    Checks --> Digital["pypdf text extraction"]
     Digital --> Meaningful{"Meaningful text?"}
     Meaningful -->|Yes| RawText["Raw text + confidence 1.0"]
-    Meaningful -->|No| Images["pdf2image pages"]
+    Meaningful -->|No| Images["pdf2image pages (bounded)"]
     Images --> OCR["EasyOCR"]
     OCR --> Confidence{"Confidence >= 0.6?"}
     Confidence -->|Yes| RawText
     Confidence -->|No| Tesseract["Tesseract fallback"]
     Tesseract --> RawText
-    RawText --> LLM["Ollama LLM extraction"]
-    LLM --> JSON["Structured defect JSON"]
+    RawText --> Fence["Fence as untrusted document"]
+    Fence --> LLM["Ollama, JSON-schema constrained"]
+    LLM --> Validate["Pydantic validation + sanitising"]
+    Validate --> Ground["Grounding check: drop values not in source"]
+    Ground --> Score["Computed confidence"]
+    Score --> Review["Draft for human review"]
 ```
 
-Draft MCP query flow on `feature/mcp-server`:
-
-| Flow | Source | Transformations | Sink | Trigger | SLA / throughput |
-| --- | --- | --- | --- | --- | --- |
-| Natural-language database question answering | User question sent to future MCP tool | SQLAlchemy schema introspection; Ollama `sqlcoder:7b` SQL generation; `SELECT`-only validation; query execution | PostgreSQL result rows returned as dictionaries | Future MCP tool invocation; no runnable server yet | Not specified |
+Natural-language query flow (REST assistant and MCP):
 
 ```mermaid
 flowchart LR
-    Question["Natural-language database question"] --> Schema["Inspect PostgreSQL schema"]
-    Schema --> Prompt["Build SQL-generation prompt"]
-    Prompt --> Ollama["Ollama sqlcoder:7b"]
-    Ollama --> SQL["Generated SQL"]
-    SQL --> Guard["SQL guard: SELECT only, LIMIT 100"]
-    Guard --> Execute["SQLAlchemy query executor"]
-    Execute --> Rows["Result rows as dictionaries"]
+    Question["Question (UI / MCP client)"] --> Identify["Authenticate user"]
+    Identify --> LLM["Ollama tool calling (assistant only)"]
+    LLM --> Call["One tool call + arguments"]
+    Call --> Allow{"Tool allow-listed and args valid?"}
+    Allow -->|No| Reject["422 / tool error"]
+    Allow -->|Yes| Scoped["Fixed ORM query from caller's scoped query"]
+    Scoped --> Rows["Structured result (capped)"]
 ```
 
 Data stores:
 
 | Store | Technology | Schema highlights | Retention | Access patterns |
 | --- | --- | --- | --- | --- |
-| `defect_management` | PostgreSQL 15 | `users`, `role`, `vessel`, `vendor`, `equipment_master`, `equipment`, `defect`, `vendor_assignment`, `defect_history` | Not specified in code | Direct SQLAlchemy ORM reads/writes per API request |
-| Docker volume `postgres_data` | Docker named volume | PostgreSQL data directory | Persists across container restarts until volume removal | Used by local Docker Compose database |
-| Docker volume `pgadmin_data` | Docker named volume | pgAdmin state | Persists across container restarts until volume removal | Used by local pgAdmin service |
+| `defect_management` | PostgreSQL 16 | `users`, `role`, `vessel`, `vendor`, `equipment_master`, `equipment`, `defect`, `vendor_assignment`, `defect_history` | Not specified in code | Direct SQLAlchemy ORM reads/writes per API request |
+| Docker volume `postgres_data` | Docker named volume | PostgreSQL data directory | Persists until volume removal | Local Compose database |
+| Docker volume `ollama_data` | Docker named volume | Downloaded LLM models | Persists until volume removal | Local Ollama |
+| Docker volume `pgadmin_data` | Docker named volume | pgAdmin state | Persists until volume removal | Optional pgAdmin |
 
 Data contracts:
 
-- Request and response contracts are enforced by Pydantic schemas in `app/schemas/`.
-- Database shape is enforced by SQLAlchemy models in `app/models/`.
-- FastAPI generates OpenAPI documentation automatically at runtime.
-- No Avro, Protobuf, JSON Schema files, or checked-in OpenAPI specification are present.
-- On `feature/defect-ingestion-system`, the intended `DefectExtraction` Pydantic contract is referenced but not yet implemented.
-- On `feature/mcp-server`, no MCP protocol schema, tool manifest, or OpenAPI surface is implemented yet.
+- Request and response contracts are enforced by Pydantic schemas in `app/schemas/`; request schemas reject unknown fields.
+- `DefectExtraction` (`app/schemas/ingestion.py`) is both the LLM output schema and the ingestion response contract.
+- Query tool argument schemas in `app/services/query_tools.py` double as the LLM tool definitions and MCP tool signatures.
+- Database shape is enforced by SQLAlchemy models in `app/models/`. Tables are created with `create_all`; there are no migrations yet, so schema changes require recreating local databases.
+- FastAPI generates OpenAPI documentation at runtime (disabled when `APP_ENV=production`).
 
 ## 7. API & Interface Reference
 
-The public interface is a REST API served by FastAPI. When the application is running locally, generated docs are available at:
+The public interface is a REST API served by FastAPI. When the application is running locally (not in production mode), generated docs are available at:
 
 - Swagger UI: `http://localhost:8000/docs`
-- ReDoc: `http://localhost:8000/redoc`
 - OpenAPI JSON: `http://localhost:8000/openapi.json`
 
-All routes except `/`, `/auth/login`, and `/auth/refresh` require a Bearer token unless otherwise noted.
+All routes except `/health`, `/auth/login`, and `/auth/refresh` require a Bearer token. Collection endpoints accept `skip` and `limit` query parameters where noted.
 
-### Root
+### Health
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
-| `GET` | `/` | No | Health-style root message |
+| `GET` | `/health` | No | Liveness check |
 
 Response:
 
 ```json
-{ "message": "API is running" }
+{ "status": "ok" }
 ```
 
 ### Auth
 
 | Method | Path | Auth | Request | Response | Errors |
 | --- | --- | --- | --- | --- | --- |
-| `POST` | `/auth/login` | No | `UserLogin` | Access and refresh token | `401` invalid credentials |
-| `POST` | `/auth/refresh` | No | Query/body parameter `refresh_token: string` | New access token | `401` invalid token |
+| `POST` | `/auth/login` | No | `UserLogin` | Access and refresh token | `401` invalid credentials, `429` rate limited |
+| `POST` | `/auth/refresh` | No | JSON body `{"refresh_token": "<jwt>"}` | New access token | `401` invalid token |
+| `GET` | `/auth/me` | Any | None | Current user, role, organisation, vendor | `401` |
 
 Login request:
 
 ```json
 {
   "email": "admin@example.com",
-  "password": "admin123"
+  "password": "<password>"
 }
 ```
 
@@ -399,18 +358,20 @@ Login response:
 
 | Method | Path | Auth role | Request | Response | Errors |
 | --- | --- | --- | --- | --- | --- |
-| `POST` | `/users/` | Admin | `UserCreate` | Message | `400`, `401`, `403` |
-| `GET` | `/users/{user_id}` | Admin | None | `UserResponse` | `401`, `403` |
-| `PATCH` | `/users/{user_id}` | Admin | `UserUpdate` | Message | `400`, `401`, `403`, `404` |
+| `GET` | `/users/?skip=0&limit=50` | Admin | None | List of `UserResponse` | `401`, `403` |
+| `GET` | `/users/roles` | Admin | None | List of `{role_id, role_name}` | `401`, `403` |
+| `POST` | `/users/` | Admin | `UserCreate` | `UserResponse` (`201`) | `400`, `401`, `403`, `404`, `422` |
+| `GET` | `/users/{user_id}` | Admin | None | `UserResponse` | `401`, `403`, `404` |
+| `PATCH` | `/users/{user_id}` | Admin | `UserUpdate` | `UserResponse` | `400`, `401`, `403`, `404`, `422` |
 | `DELETE` | `/users/{user_id}` | Admin | None | Message | `400`, `401`, `403`, `404` |
 
-Create user request:
+Create user request (`vendor_id` is required for, and only allowed on, `Vendor` users):
 
 ```json
 {
   "name": "Guarantee User",
   "email": "guarantee@example.com",
-  "password": "change-me",
+  "password": "<12+ chars, 3 character classes>",
   "role_id": 2,
   "organisation": "Shipyard A"
 }
@@ -424,7 +385,8 @@ User response:
   "name": "Admin",
   "email": "admin@example.com",
   "role_id": 1,
-  "organisation": "SYSTEM"
+  "organisation": "SYSTEM",
+  "vendor_id": null
 }
 ```
 
@@ -432,9 +394,9 @@ User response:
 
 | Method | Path | Auth role | Request | Response | Errors |
 | --- | --- | --- | --- | --- | --- |
-| `POST` | `/vessels/` | GuaranteeDept | `VesselCreate` | `VesselResponse` | `401`, `403`, validation errors |
-| `GET` | `/vessels/` | GuaranteeDept, OverseeingTeam | None | List of `VesselResponse` | `400`, `401`, `403` |
-| `GET` | `/vessels/{vessel_id}` | GuaranteeDept, OverseeingTeam intended | None | `VesselResponse` | `401`, `403`, `404` |
+| `POST` | `/vessels/` | GuaranteeDept | `VesselCreate` | `VesselResponse` (`201`) | `401`, `403`, `422` |
+| `GET` | `/vessels/` | GuaranteeDept (all), OverseeingTeam (own organisation) | None | List of `VesselResponse` | `401`, `403` |
+| `GET` | `/vessels/{vessel_id}` | GuaranteeDept, OverseeingTeam (own organisation) | None | `VesselResponse` | `401`, `403`, `404` |
 
 Create vessel request:
 
@@ -453,11 +415,11 @@ Create vessel request:
 
 | Method | Path | Auth role | Request | Response | Errors |
 | --- | --- | --- | --- | --- | --- |
-| `POST` | `/vendors/` | Admin, GuaranteeDept | `VendorCreate` | `VendorResponse` | `400`, `401`, `403` |
-| `GET` | `/vendors/?skip=0&limit=10` | Admin, GuaranteeDept, OverseeingTeam | None | List of `VendorResponse` | `401`, `403` |
+| `POST` | `/vendors/` | Admin, GuaranteeDept | `VendorCreate` | `VendorResponse` | `400`, `401`, `403`, `422` |
+| `GET` | `/vendors/?skip=0&limit=10` | Admin, GuaranteeDept, OverseeingTeam | None | List of `VendorResponse` (`limit` 1–100) | `401`, `403` |
 | `GET` | `/vendors/{vendor_id}` | Admin, GuaranteeDept, OverseeingTeam | None | `VendorResponse` | `401`, `403`, `404` |
 | `PATCH` | `/vendors/{vendor_id}` | Admin, GuaranteeDept | `VendorUpdate` | Message | `400`, `401`, `403`, `404` |
-| `DELETE` | `/vendors/{vendor_id}` | Admin | None | Message | `401`, `403`, `404` |
+| `DELETE` | `/vendors/{vendor_id}` | Admin | None | Message | `401`, `403`, `404`, `409` if still referenced |
 
 Create vendor request:
 
@@ -474,11 +436,11 @@ Create vendor request:
 
 | Method | Path | Auth role | Request | Response | Errors |
 | --- | --- | --- | --- | --- | --- |
-| `POST` | `/equipment/types` | Admin, GuaranteeDept | `EquipmentTypeCreate` | `EquipmentTypeResponse` | `401`, `403` |
+| `POST` | `/equipment/types` | Admin, GuaranteeDept | `EquipmentTypeCreate` | `EquipmentTypeResponse` (`201`) | `401`, `403` |
 | `GET` | `/equipment/types` | Admin, GuaranteeDept, OverseeingTeam | None | List of `EquipmentTypeResponse` | `401`, `403` |
-| `POST` | `/equipment/` | GuaranteeDept | `EquipmentCreate` | `EquipmentResponse` | `401`, `403`, `404` |
-| `GET` | `/equipment/` | GuaranteeDept, OverseeingTeam | None | List of `EquipmentResponse` | `401`, `403` |
-| `GET` | `/equipment/vessel/{vessel_id}` | GuaranteeDept, OverseeingTeam | None | List of `EquipmentResponse` | `401`, `403` |
+| `POST` | `/equipment/` | GuaranteeDept | `EquipmentCreate` | `EquipmentResponse` (`201`) | `401`, `403`, `404` |
+| `GET` | `/equipment/` | GuaranteeDept (all), OverseeingTeam (own organisation) | None | List of `EquipmentResponse` | `401`, `403` |
+| `GET` | `/equipment/vessel/{vessel_id}` | GuaranteeDept, OverseeingTeam (own organisation) | None | List of `EquipmentResponse` | `401`, `403`, `404` |
 
 Create equipment type request:
 
@@ -505,10 +467,10 @@ Create equipment request:
 
 | Method | Path | Auth role | Request | Response | Errors |
 | --- | --- | --- | --- | --- | --- |
-| `POST` | `/defects/` | OverseeingTeam | `DefectCreate` | `DefectResponse` | `400`, `401`, `403`, `404` |
-| `GET` | `/defects/` | Any authenticated role, role-scoped | None | List of `DefectResponse` | `401`, `403` |
+| `POST` | `/defects/` | OverseeingTeam (own organisation's vessels) | `DefectCreate` | `DefectResponse` (`201`) | `400`, `401`, `403`, `404`, `422` |
+| `GET` | `/defects/?skip=0&limit=50` | GuaranteeDept, OverseeingTeam, Vendor (scoped) | None | List of `DefectResponse` | `401`, `403` |
 | `GET` | `/defects/{defect_id}` | GuaranteeDept, matching OverseeingTeam, assigned Vendor | None | `DefectResponse` | `401`, `403`, `404` |
-| `PATCH` | `/defects/{defect_id}/status` | Status-dependent | `DefectStatusUpdate` | Message | `401`, `403`, `404` |
+| `PATCH` | `/defects/{defect_id}/status` | Per transition table (section 5) | `DefectStatusUpdate` | `DefectResponse` | `401`, `403`, `404`, `409`, `422` |
 | `GET` | `/defects/{defect_id}/history` | GuaranteeDept, matching OverseeingTeam, assigned Vendor | None | List of `DefectHistoryResponse` | `401`, `403`, `404` |
 
 Create defect request:
@@ -525,10 +487,14 @@ Defect response:
 
 ```json
 {
+  "defect_id": 1,
   "vessel_id": 1,
   "equipment_id": 1,
   "description": "Hydraulic pressure drops during operation",
-  "status": "OPEN"
+  "status": "OPEN",
+  "created_at": "2026-12-13",
+  "cost_to_shipyard": null,
+  "date_of_liquidation": null
 }
 ```
 
@@ -542,15 +508,13 @@ Update status request:
 
 ### Assignments
 
-The assignment router is currently mounted at the misspelled prefix `/assigments`.
-
 | Method | Path | Auth role | Request | Response | Errors |
 | --- | --- | --- | --- | --- | --- |
-| `POST` | `/assigments/` | GuaranteeDept | `AssignmentCreate` | `AssignmentResponse` | `400`, `401`, `403`, `404` |
-| `GET` | `/assigments/` | Intended GuaranteeDept, currently checks `Guarantee Dept` | None | List of `AssignmentResponse` | `401`, `403` |
-| `GET` | `/assigments/vendor_assignment` | Vendor | None | List of `AssignmentResponse` | `401`, `403` |
+| `POST` | `/assignments/` | GuaranteeDept | `AssignmentCreate` | `AssignmentResponse` (`201`) | `401`, `403`, `404`, `409` |
+| `GET` | `/assignments/?skip=0&limit=50` | GuaranteeDept | None | List of `AssignmentResponse` | `401`, `403` |
+| `GET` | `/assignments/vendor_assignment` | Vendor | None | Assignments for the caller's vendor company | `401`, `403` |
 
-Assignment request:
+Assignment request (`vendor_id` is the vendor company id):
 
 ```json
 {
@@ -566,19 +530,18 @@ Assignment response:
   "assignment_id": 1,
   "defect_id": 1,
   "vendor_id": 4,
-  "assigned_by": 2
+  "assigned_by": 2,
+  "assignment_date": "2026-12-13"
 }
 ```
 
-### Ingestion API Draft on `feature/defect-ingestion-system`
-
-These endpoints are present as draft route code on the feature branch, but the branch is not yet runnable end-to-end because the orchestrator and structured extraction schema are incomplete.
+### Ingestion
 
 | Method | Path | Auth role | Request | Response | Errors |
 | --- | --- | --- | --- | --- | --- |
-| `POST` | `/ingestion/pdf` | Any authenticated user | Multipart file field `file`, must end with `.pdf` | Orchestrator result | `400`, `401`, `500` |
-| `POST` | `/ingestion/email` | Any authenticated user | `EmailIngestionRequest` | Orchestrator result | `401`, `500` |
-| `POST` | `/ingestion/form` | Any authenticated user | `FormIngestionRequest` | Orchestrator result | `401`, `500` |
+| `POST` | `/ingestion/pdf` | OverseeingTeam, GuaranteeDept | Multipart file field `file` (`.pdf`, PDF content) | `IngestionResult` | `400`, `401`, `403`, `413` |
+| `POST` | `/ingestion/email` | OverseeingTeam, GuaranteeDept | `EmailIngestionRequest` | `IngestionResult` | `400`, `401`, `403`, `422` |
+| `POST` | `/ingestion/form` | OverseeingTeam, GuaranteeDept | `FormIngestionRequest` | `IngestionResult` | `401`, `403`, `422` |
 
 Email ingestion request:
 
@@ -590,191 +553,196 @@ Email ingestion request:
 }
 ```
 
-Form ingestion request:
+Ingestion result:
 
 ```json
 {
-  "data": {
+  "status": "needs_review",
+  "confidence_score": 0.68,
+  "review_required": true,
+  "extracted_fields": {
     "vessel_name": "Series A",
     "system_equipment": "Hydraulic pump",
     "defect_description": "Pressure drops during operation"
+  },
+  "warnings": ["Dropped 'department': value not found in source document"]
+}
+```
+
+### Assistant
+
+| Method | Path | Auth role | Request | Response | Errors |
+| --- | --- | --- | --- | --- | --- |
+| `POST` | `/assistant/query` | GuaranteeDept, OverseeingTeam, Vendor | `{"question": "<3–500 chars>"}` | `{answered, tool, arguments, result}` | `401`, `403`, `404`, `422`, `503` if the LLM is unavailable |
+
+### MCP Server
+
+Run with `D448_API_TOKEN=<access token> python -m app.mcp_server` (stdio transport). Example client configuration:
+
+```json
+{
+  "mcpServers": {
+    "d448": {
+      "command": "python",
+      "args": ["-m", "app.mcp_server"],
+      "cwd": "/path/to/repo",
+      "env": { "DATABASE_URL": "...", "SECRET_KEY": "...", "D448_API_TOKEN": "<access token>" }
+    }
   }
 }
 ```
 
-### MCP Server Draft on `feature/mcp-server`
-
-The branch adds Docker Compose scaffolding for a future MCP server on port `8001`, but no public MCP tool or HTTP interface is implemented yet because `app/mcp/server.py` and `app/mcp/tools/query_tool.py` are empty.
-
-Visible internal service functions:
-
-| Function | File | Purpose |
+| Tool | Arguments | Purpose |
 | --- | --- | --- |
-| `get_schema_text()` | `app/mcp/services/schema.py` | Returns a text representation of database tables and columns using SQLAlchemy inspection |
-| `generate_sql(question, schema)` | `app/mcp/services/nl_to_sql.py` | Calls Ollama to generate a SQL query from a natural-language question and schema text |
-| `validate_sql(query)` | `app/mcp/services/sql_guard.py` | Allows only `SELECT` queries, rejects common write/DDL operations, and appends `LIMIT 100` if missing |
-| `execute_query(sql)` | `app/mcp/services/query_executor.py` | Executes SQL and returns rows as dictionaries |
+| `list_defects` | `status`, `vessel_id`, `equipment_id`, `created_after`, `created_before`, `text`, `limit` | Filtered defect list |
+| `get_defect` | `defect_id` | One defect with full history |
+| `defect_stats` | `group_by`: `status` / `vessel` / `equipment_type` | Grouped counts |
+| `list_vessels` | `guarantee`: `active` / `expired` / `any`, `limit` | Vessel list |
+| `expiring_guarantees` | `within_days` | Vessels whose guarantee ends soon |
 
 ## 8. Configuration & Environment Variables
+
+All variables are documented in `.env.example`. Real values belong in `.env`, which is git-ignored.
 
 ### App and Auth
 
 | Variable | Required | Default | Description | Example |
 | --- | --- | --- | --- | --- |
-| `SECRET_KEY` | Required | None | JWT signing key. Secret; do not commit real values. | `change-me-in-local-dev` |
+| `SECRET_KEY` | Required | None (startup fails) | JWT signing key, at least 32 characters. Secret. | `openssl rand -hex 32` |
+| `APP_ENV` | Optional | `development` | `production` disables `/docs` and `/openapi.json` | `production` |
+| `ACCESS_TOKEN_EXPIRE_MIN` | Optional | `30` | Access token lifetime | `30` |
+| `REFRESH_TOKEN_EXPIRE_DAYS` | Optional | `7` | Refresh token lifetime | `7` |
+| `LOGIN_MAX_ATTEMPTS` / `LOGIN_WINDOW_S` | Optional | `5` / `300` | Failed logins allowed per account+IP per window (per-IP limit is 4×) | `5` |
+| `CORS_ORIGINS` | Optional | `http://localhost:3000` | Comma-separated allowed origins | `https://d448.example.com` |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Optional | None | Bootstrap admin created on startup if both are set | |
 
-### Ingestion Feature Branch
+### Ingestion and LLM
 
-The `feature/defect-ingestion-system` branch hardcodes the Ollama model name in `app/services/ingestion/llm_service.py` rather than reading it from an environment variable.
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `OLLAMA_HOST` | Optional | `http://localhost:11434` | Ollama base URL (`http://ollama:11434` in Compose) |
+| `OLLAMA_MODEL` | Optional | `llama3.1:8b` | Model for extraction and tool calling; must support tool calling |
+| `LLM_TIMEOUT_S` | Optional | `90` | LLM request timeout |
+| `LLM_MAX_INPUT_CHARS` | Optional | `12000` | Document text passed to the model |
+| `REVIEW_CONFIDENCE_THRESHOLD` | Optional | `0.75` | Below this, results are marked `needs_review` |
+| `MAX_UPLOAD_MB` | Optional | `10` | Maximum PDF / attachment size |
+| `MAX_PDF_PAGES` | Optional | `10` | Maximum pages per PDF |
+| `MAX_EMAIL_ATTACHMENTS` | Optional | `5` | Maximum attachments per email |
+| `OCR_DPI` / `OCR_TIMEOUT_S` | Optional | `200` / `120` | Rasterisation resolution and timeout |
+| `MAX_CONCURRENT_INGESTIONS` | Optional | `2` | Concurrent OCR/LLM jobs per process |
 
-| Variable | Required | Default | Description | Example |
-| --- | --- | --- | --- | --- |
-| Not configured | N/A | `llama3:8b-instruct-q4_K_M` in code | Ollama model used for local structured extraction | Recommended future variable: `OLLAMA_MODEL=llama3:8b-instruct-q4_K_M` |
+### MCP Server
 
-### MCP Server Feature Branch
-
-These variables are used by `feature/mcp-server`.
-
-| Variable | Required | Default | Description | Example |
-| --- | --- | --- | --- | --- |
-| `DATABASE_URL` | Required | None | PostgreSQL connection string used by MCP schema inspection and query execution. Secret when it contains credentials. | `postgresql://postgres:postgres@db:5432/defect_management` |
-| `OLLAMA_BASE_URL` | Optional | `http://ollama:11434` | Base URL for the Ollama service used by natural-language-to-SQL generation. | `http://ollama:11434` |
-| `OLLAMA_MODEL` | Optional | `sqlcoder:7b` | Ollama model used to generate SQL queries. | `sqlcoder:7b` |
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `D448_API_TOKEN` | Required | None | Access token (from `POST /auth/login`) of the user the MCP server acts as |
 
 ### Database
 
 | Variable | Required | Default | Description | Example |
 | --- | --- | --- | --- | --- |
-| `DATABASE_URL` | Required | None | SQLAlchemy database connection string. Secret when it contains credentials. | `postgresql://postgres:postgres@localhost:5432/defect_management` |
+| `DATABASE_URL` | Required | None (startup fails) | SQLAlchemy connection string. Secret when it contains credentials. | `postgresql+psycopg2://d448:<password>@localhost:5432/defect_management` |
 
-### Docker Compose Defaults
+### Docker Compose
 
-| Variable / setting | Required | Default in compose | Description |
+| Variable | Required | Default in compose | Description |
 | --- | --- | --- | --- |
-| `POSTGRES_USER` | Yes | `postgres` | PostgreSQL username for local Compose database |
-| `POSTGRES_PASSWORD` | Yes | `postgres` | PostgreSQL password for local Compose database; secret outside local dev |
-| `POSTGRES_DB` | Yes | `defect_management` | PostgreSQL database name |
-| `PGADMIN_DEFAULT_EMAIL` | Yes | `admin@admin.com` | Local pgAdmin login email |
-| `PGADMIN_DEFAULT_PASSWORD` | Yes | `admin` | Local pgAdmin password; secret outside local dev |
+| `POSTGRES_USER` | Optional | `d448` | PostgreSQL username |
+| `POSTGRES_PASSWORD` | Required | None (compose fails) | PostgreSQL password. Secret. |
+| `POSTGRES_DB` | Optional | `defect_management` | PostgreSQL database name |
+| `PGADMIN_EMAIL` / `PGADMIN_PASSWORD` | Required for the `tools` profile | None | pgAdmin login. Secret. |
 
-Important: the checked-in `.env` currently contains database credentials and a JWT secret. For production use, replace these values and keep real secrets out of version control.
+### Frontend
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `BACKEND_URL` | Optional | `http://localhost:8000` | Server-side URL the Next.js BFF proxy uses to reach the API |
 
 ## 9. Local Development Setup
 
 ### Prerequisites
 
-- Python 3.11, matching the Dockerfile and GitHub Actions workflow.
-- Docker and Docker Compose.
-- Git.
+- Python 3.11+ (3.11 matches the Dockerfile and CI).
+- Node.js 20+ and pnpm for the frontend.
+- Docker and Docker Compose (for Option A).
+- Optional: Ollama for AI features; Tesseract and Poppler for scanned PDFs when running on the host.
 
 ### Option A: Run with Docker Compose
 
-1. Create or update `.env` for local development:
+1. Create `.env` from the template and fill in the secrets:
 
-   ```env
-   DATABASE_URL=postgresql://postgres:postgres@db:5432/defect_management
-   SECRET_KEY=change-me-in-local-dev
+   ```bash
+   cp .env.example .env   # set SECRET_KEY, POSTGRES_PASSWORD, ADMIN_EMAIL, ADMIN_PASSWORD
    ```
 
-2. Start the full local stack:
+2. Start the stack and pull the model:
 
    ```bash
    docker compose up --build
+   docker compose exec ollama ollama pull llama3.1:8b
    ```
 
-3. Open the services:
+3. Open the services (bound to localhost only):
 
    - API: `http://localhost:8000`
    - Swagger UI: `http://localhost:8000/docs`
-   - ReDoc: `http://localhost:8000/redoc`
-   - pgAdmin: `http://localhost:5050`
+   - pgAdmin (optional): `docker compose --profile tools up`, then `http://localhost:5050`
 
-4. Log in with the seeded admin account after startup:
+4. Log in with the `ADMIN_EMAIL` / `ADMIN_PASSWORD` you configured.
 
-   ```json
-   {
-     "email": "admin@example.com",
-     "password": "admin123"
-   }
-   ```
-
-### Option B: Run the API directly on the host
-
-1. Create and activate a virtual environment:
-
-   ```bash
-   python -m venv venv
-   .\venv\Scripts\activate
-   ```
-
-2. Install dependencies:
-
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. Run PostgreSQL locally or with Compose:
-
-   ```bash
-   docker compose up db pgadmin
-   ```
-
-4. Use a host-accessible database URL:
-
-   ```env
-   DATABASE_URL=postgresql://postgres:postgres@localhost:5432/defect_management
-   SECRET_KEY=change-me-in-local-dev
-   ```
-
-5. Start the API:
-
-   ```bash
-   uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-   ```
-
-### Tests, Linters, Formatters, and Type Checks
-
-No test runner, linter, formatter, type checker, or pre-commit configuration is present in the repository. The CI pipeline installs security tools dynamically, but it does not run unit tests, formatting checks, or type checks.
-
-Security checks can be run manually with tools used by CI:
+### Option B: Run on the host (SQLite, quickest)
 
 ```bash
-pip install pip-audit bandit
-pip-audit
-bandit -r .
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+
+cat > .env <<EOF
+SECRET_KEY=$(openssl rand -hex 32)
+DATABASE_URL=sqlite:///./d448.db
+EOF
+
+python -m scripts.seed_demo          # optional demo data (run once)
+uvicorn app.main:app --reload --port 8000
 ```
 
-To try the `feature/defect-ingestion-system` work once it is completed, additional Python packages and system tools will be required. The branch currently references OCR and LLM dependencies in source code but does not add them to `requirements.txt` or the Dockerfile.
+Demo accounts (`admin`, `gd`, `ot`, `ot2`, `vendor` `@d448.example.com`) use the password printed by the seed script. To reset, delete `d448.db` and re-run the seed. For scanned PDFs on the host, also install `tesseract` and `poppler-utils` and run `pip install -r requirements-ocr.txt`.
 
-To try the `feature/mcp-server` work once it is completed, the branch will need a server implementation in `app/mcp/server.py`, a registered tool in `app/mcp/tools/query_tool.py`, and dependency updates for imported packages such as `requests` and `sqlparse`.
+### Frontend
+
+```bash
+cd dnlmanage-frontend
+cp .env.example .env.local
+pnpm install
+pnpm dev                             # http://localhost:3000
+```
+
+### Tests, Linters, and Security Checks
+
+```bash
+pytest                                # backend test suite
+bandit -r app -ll -ii                 # SAST (CI gate)
+pip-audit -r requirements.txt -r requirements-ocr.txt
+cd dnlmanage-frontend && pnpm lint && pnpm build
+```
 
 ## 10. Testing Strategy
 
-No automated test suite is present in the repository. There are no unit, integration, end-to-end, contract, performance, or chaos tests checked in, and no coverage threshold is configured.
-
-Current verification coverage:
+The backend has a pytest suite in `tests/` that runs against in-memory SQLite. LLM calls are replaced with fakes, so no GPU, Ollama, or OCR stack is needed. CI runs it on every push and pull request.
 
 | Tier | Status | Notes |
 | --- | --- | --- |
-| Unit tests | Not configured | No test files or test runner configuration found |
-| Integration tests | Not configured | Database-backed route behavior is not covered by tests |
-| End-to-end tests | Not configured | No browser or API e2e tests found |
-| Contract tests | Partially implicit | FastAPI and Pydantic enforce runtime request/response contracts |
-| Security tests | Configured in CI | Safety, pip-audit, Bandit, Gitleaks, Docker Scout, Trivy, OWASP ZAP |
-| Coverage | Not configured | No coverage tool or threshold found |
-
-Recommended first test additions:
-
-- Auth login and refresh tests.
-- Role-based authorization tests for each router.
-- Defect lifecycle tests covering create, assign, status update, and history.
-- Regression tests for role-name mismatches and the `/assigments` route typo.
-- Feature-branch tests for PDF text extraction, OCR fallback behavior, LLM JSON validation, and ingestion endpoint authentication.
-- Feature-branch tests for MCP SQL generation prompts, SQL guard bypass attempts, schema introspection, query execution, and authorization boundaries.
+| Unit tests | Configured | Workflow rules, LLM extraction safeguards, grounding, confidence, query tools |
+| Integration tests | Configured | Database-backed route tests through FastAPI `TestClient` |
+| Authorization tests | Configured | Cross-organisation and cross-vendor IDOR/BOLA cases for every resource; role checks; token tampering (wrong key, `alg=none`, expired, wrong type) |
+| AI safety tests | Configured | Prompt-injection fencing, hallucinated-value dropping, invalid model output, tool allow-listing and argument validation, scoped results |
+| MCP tests | Configured | Caller identity, token validation, scoped results |
+| End-to-end tests | Not configured | The frontend has typecheck, lint, and build checks but no automated browser tests |
+| Coverage | Not configured | No coverage threshold |
 
 ## 11. DevSecOps Pipeline
 
-The GitHub Actions pipeline is defined in `.github/workflows/pipeline.yml`.
+The GitHub Actions pipeline is defined in `.github/workflows/pipeline.yml`. The workflow token is limited to `contents: read`.
 
 Triggers:
 
@@ -785,103 +753,87 @@ Jobs and stages:
 
 | Job | Depends on | Stages |
 | --- | --- | --- |
-| `devsecops` | None | Checkout, set up Python 3.11, install dependencies, Safety scan, pip-audit scan, Bandit SAST |
-| `secret_scan` | None | Checkout, Gitleaks secret detection |
-| `image_scan` | `devsecops`, `secret_scan` | Checkout, Docker build, Docker login, Docker Scout scan, Trivy image scan |
-| `dast_scan` | `image_scan` | Checkout, Docker build, run container on port 8000, OWASP ZAP baseline scan |
-
-Security tooling:
-
-- SCA / dependency scanning: Safety and pip-audit.
-- SAST: Bandit.
-- Secret scanning: Gitleaks.
-- Container scanning: Docker Scout and Trivy.
-- DAST: OWASP ZAP baseline scan.
-- IaC scanning: not configured.
+| `tests` | None | Checkout, set up Python 3.11, install `requirements-dev.txt`, run pytest |
+| `sast` | None | Bandit (medium+ severity and confidence), pip-audit, Safety (informational, push only) |
+| `secret_scan` | None | Gitleaks over full history |
+| `image_scan` | `tests`, `sast`, `secret_scan` | Docker build, Trivy (fixable CRITICAL/HIGH), Docker Scout (informational, push only) |
+| `dast_scan` | `image_scan` | Postgres service, run container with CI-only secrets, wait for `/health`, OWASP ZAP API scan against the OpenAPI spec |
 
 Pipeline behavior:
 
-- Most security scan steps use `continue-on-error: true`, so findings do not necessarily fail the build.
-- Docker image is built locally as `myapp:latest`.
-- Docker login uses `DOCKER_USER` and `DOCKER_PASS` repository secrets.
-- Safety uses `SAFETY_API_KEY`.
-- No artifact publishing or image push is configured.
-- No deployment stage is configured.
-- No environment promotion path, gates, rollback procedure, or deploy-time observability hooks are present.
+- pytest, Bandit, pip-audit, Gitleaks, Trivy, and ZAP failures fail the build. Safety and Docker Scout are informational because they need secrets that pull requests from forks don't have.
+- No artifact publishing, image push, or deployment stage is configured.
 
 ## 12. Infrastructure & IaC
 
-No cloud infrastructure or Infrastructure-as-Code tool is present. There are no Terraform, Pulumi, CDK, Helm, Kustomize, Kubernetes, or cloud provider configuration files in the repository.
-
-Local infrastructure is provided by Docker Compose:
+No cloud infrastructure or Infrastructure-as-Code tool is present. Local infrastructure is provided by Docker Compose:
 
 | Service | Image/build | Ports | Purpose |
 | --- | --- | --- | --- |
-| `db` | `postgres:15` | `5432:5432` | PostgreSQL database |
-| `backend` | Built from `Dockerfile` | `8000:8000` | FastAPI application |
-| `pgadmin` | `dpage/pgadmin4` | `5050:80` | Local database administration |
-| `mcp` | Built from `Dockerfile` on `feature/mcp-server` | `8001:8001` | Draft MCP server container; not runnable until server code is implemented |
-| `ollama` | `ollama/ollama` on `feature/mcp-server` | `11434:11434` | Local LLM runtime for SQL generation |
+| `db` | `postgres:16-alpine` | `127.0.0.1:5432` | PostgreSQL database, with healthcheck |
+| `ollama` | `ollama/ollama` | Not published (internal network only) | Local LLM runtime |
+| `backend` | Built from `Dockerfile` | `127.0.0.1:8000` | FastAPI application (non-root user, healthcheck) |
+| `pgadmin` | `dpage/pgadmin4`, `tools` profile | `127.0.0.1:5050` | Optional database administration |
 
 State and persistence:
 
-- PostgreSQL data persists in the Docker volume `postgres_data`.
-- pgAdmin data persists in the Docker volume `pgadmin_data`.
-- On `feature/mcp-server`, Ollama model data persists in the Docker volume `ollama_data`.
+- PostgreSQL data persists in the Docker volume `postgres_data`, Ollama models in `ollama_data`, pgAdmin state in `pgadmin_data`.
 - No backup, restore, disaster recovery, remote state, or locking strategy is defined.
 
 ## 13. Observability
 
 Logging:
 
-- The application does not configure a logging framework.
-- Uvicorn/FastAPI default server logs are available when running the application.
-- Seed functions print simple startup messages to stdout.
-- Structured logging is not configured.
+- Standard library logging is configured in `app/main.py` (timestamp, level, logger name).
+- Unhandled exceptions and integrity errors are logged server-side; clients receive generic messages.
+- Raw document text and LLM output are not logged.
+- Structured (JSON) logging is not configured.
 
-Metrics:
+Metrics, tracing, and alerting:
 
-- No metrics library or Prometheus/OpenTelemetry metrics exporter is configured.
-- No dashboards are referenced.
-
-Tracing:
-
-- No tracing instrumentation is configured.
-- Trace propagation headers are not handled explicitly.
-
-Alerting:
-
-- No alert rules, runbooks, or incident management integration are present.
+- No metrics exporter, tracing instrumentation, dashboards, alert rules, or runbooks are configured.
 
 Health checks:
 
-- `GET /` returns `{"message": "API is running"}` and can serve as a basic liveness check.
-- No dedicated readiness endpoint is implemented.
+- `GET /health` returns `{"status": "ok"}`; the Docker image defines a `HEALTHCHECK` against it.
+- No dedicated readiness endpoint (database or Ollama connectivity) is implemented.
 
 ## 14. Security & Compliance
 
 Authentication and authorization:
 
-- Authentication uses JWT bearer tokens.
-- Passwords are hashed with bcrypt through Passlib.
-- Authorization uses role checks in FastAPI dependencies.
-- Supported seeded roles are `Admin`, `GuaranteeDept`, `OverseeingTeam`, and `Vendor`.
+- JWT bearer tokens (PyJWT, HS256 pinned, required claims, typed access and refresh tokens); role and organisation re-read from the database per request.
+- bcrypt password hashing with a password-strength policy; per-account and per-IP login rate limiting; timing-equalised login.
+- Role checks in FastAPI dependencies plus object-level authorization in `app/core/access.py`, shared by REST, the assistant, and the MCP server.
+- Strict request schemas (unknown fields rejected) prevent mass assignment; list endpoints are paginated.
+
+Application hardening:
+
+- Explicit CORS allow-list; security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cache-Control: no-store`, CSP).
+- Generic `500` responses without stack traces; OpenAPI docs disabled in production.
+- Upload validation and resource limits on ingestion; blocking OCR/LLM work off the event loop.
+- Frontend: JWTs in httpOnly `SameSite=Strict` cookies, `Origin` checks on mutations, proxy path allow-list, relative-only login redirects, strict CSP.
+
+AI-specific controls:
+
+- Untrusted document text is fenced and treated as data; LLM output is schema-constrained, validated, sanitised, and grounded against the source.
+- LLM output is never executed and never written to the database without human review.
+- The query assistant and MCP server can only call allow-listed, read-only, schema-validated tools scoped to the caller; the model never writes SQL.
+- The LLM runs locally (Ollama), so documents and query data do not leave the host.
 
 Secrets management:
 
-- Secrets are read from environment variables using `python-dotenv`.
+- Secrets are read from environment variables (`python-dotenv` locally). The app refuses to start without a strong `SECRET_KEY`, and no credentials are hard-coded.
+- `.env` is git-ignored. **However, `.env` was committed in the initial commit (`7a34705`) before it was untracked, so the `SECRET_KEY` and `DATABASE_URL` from that time remain in git history.** Treat those values as compromised: rotate the key and database password in any environment that used them, and consider rewriting history if the repository is public.
 - No Vault, AWS Secrets Manager, SOPS, or equivalent secrets manager is configured.
-- The current `.env` contains secret material and should be treated as local-only.
 
 Network security:
 
-- Docker Compose exposes PostgreSQL on `5432`, the API on `8000`, and pgAdmin on `5050`.
-- On `feature/mcp-server`, Docker Compose also exposes the draft MCP service on `8001` and Ollama on `11434`.
+- Docker Compose binds PostgreSQL, the API, and pgAdmin to `127.0.0.1` only; Ollama is not published. The container runs as a non-root user.
 - No VPC, security group, mTLS, firewall, or ingress configuration is present.
 
 Data classification and PII:
 
 - User and vendor email addresses, phone numbers, organisation names, and addresses are stored in PostgreSQL.
-- The ingestion feature branch may process uploaded defect PDFs, email bodies, and attachments that can contain operational, vessel, personnel, or contact information.
-- The MCP server feature branch may expose database query results through an AI-facing tool. The current draft includes a `SELECT`-only SQL guard, but no user-level authorization or data masking is implemented yet.
+- Ingested defect PDFs, email bodies, and attachments can contain operational, vessel, personnel, or contact information. They are processed in memory and not stored; extracted drafts are returned to the requesting user only.
 - No encryption-at-rest policy, data masking, retention policy, or data deletion workflow is defined in code.
