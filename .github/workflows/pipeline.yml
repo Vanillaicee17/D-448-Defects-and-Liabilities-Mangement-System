@@ -5,108 +5,143 @@ on:
     branches: ["main"]
   pull_request:
 
+# Least privilege for the workflow token.
+permissions:
+  contents: read
+
 jobs:
-  sast:
+  tests:
+    name: Unit & access-control tests
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run pytest
+        run: pytest
+
+  sast:
+    name: SAST & dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install Dependencies
-        run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt
+      - name: Install tools
+        run: pip install bandit pip-audit
 
-      - name: Run Safety
+      # Gate: fail on medium+ severity / medium+ confidence findings.
+      - name: Bandit (SAST)
+        run: bandit -r app -ll -ii
+
+      # Gate: fail on any known-vulnerable dependency.
+      - name: pip-audit
+        run: pip-audit -r requirements.txt -r requirements-ocr.txt
+
+      # Informational only (needs a Safety API key, which forks don't have).
+      - name: Safety
+        if: ${{ github.event_name == 'push' }}
         continue-on-error: true
         uses: pyupio/safety-action@v1
         with:
           api-key: ${{ secrets.SAFETY_API_KEY }}
           args: --detailed-output
 
-      - name: Run pip-audit
-        continue-on-error: true
-        run: |
-          pip install pip-audit
-          pip-audit
-
-      - name: Run Bandit (SAST)
-        continue-on-error: true
-        run: |
-          pip install bandit
-          bandit -r .
-
   secret_scan:
-    name: Secret Scanning on Codebase
+    name: Secret scanning
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Run Gitleaks (Secret Detection)
-        continue-on-error: true
+      # Gate: any leaked secret fails the build.
+      - name: Gitleaks
         uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   image_scan:
-    name: Build docker image and Scan image
+    name: Build & scan image
     runs-on: ubuntu-latest
-    needs: [sast, secret_scan]
-
+    needs: [tests, sast, secret_scan]
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Build Docker Image
-        run: docker build -f Dockerfile -t myapp:latest .
+      - name: Build Docker image
+        run: docker build -t d448-backend:ci .
 
-      - name: Docker Login
-        uses: docker/login-action@v2
+      # Gate: fail on fixable CRITICAL/HIGH CVEs.
+      - name: Trivy
+        uses: aquasecurity/trivy-action@0.35.0
+        with:
+          image-ref: "d448-backend:ci"
+          severity: "CRITICAL,HIGH"
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Docker login (for Scout)
+        if: ${{ github.event_name == 'push' }}
+        uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USER }}
           password: ${{ secrets.DOCKER_PASS }}
 
-      - name: Docker Scout Scan
+      # Informational second opinion.
+      - name: Docker Scout
+        if: ${{ github.event_name == 'push' }}
         continue-on-error: true
         uses: docker/scout-action@v1.18.2
         with:
           command: quickview,cves
-          image: local://myapp:latest
+          image: local://d448-backend:ci
           only-severities: high,critical
 
-      - name: Trivy Docker image
-        continue-on-error: true
-        uses: aquasecurity/trivy-action@0.35.0
-        with:
-          image-ref: "myapp:latest"
-          severity: "CRITICAL,HIGH"
-          exit-code: "0"
-
   dast_scan:
-    name: DAST Scan (ZAP)
+    name: DAST (OWASP ZAP)
     runs-on: ubuntu-latest
     needs: image_scan
-
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: d448
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-retries 10
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Build Docker Image
-        run: docker build -f Dockerfile -t myapp:latest .
+      - name: Build Docker image
+        run: docker build -t d448-backend:ci .
 
-      - name: Run Application
+      # The app refuses to start without SECRET_KEY / DATABASE_URL, so provide CI-only values.
+      - name: Run application
         run: |
-          docker run -d -p 8000:8000 myapp:latest
-          sleep 15
+          docker run -d --name api --network host \
+            -e SECRET_KEY="$(openssl rand -hex 32)" \
+            -e DATABASE_URL="postgresql+psycopg2://ci:ci-only-password@127.0.0.1:5432/d448" \
+            d448-backend:ci
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/health && exit 0; sleep 2; done
+          docker logs api; exit 1
 
-      - name: Run OWASP ZAP Scan
-        continue-on-error: true
-        uses: zaproxy/action-baseline@v0.10.0
+      - name: OWASP ZAP API scan
+        uses: zaproxy/action-api-scan@v0.9.0
         with:
-          target: "http://localhost:8000"
+          target: "http://127.0.0.1:8000/openapi.json"
+          format: openapi
+          fail_action: true
+          cmd_options: "-I" # fail on FAIL-level alerts, not on warnings
+          allow_issue_writing: false

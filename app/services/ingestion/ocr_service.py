@@ -1,10 +1,8 @@
-import numpy as np
-from typing import List, Dict
-from PIL import Image
-import easyocr
-import pytesseract
-import cv2
 import logging
+from typing import Dict, List
+
+# Heavy OCR dependencies (easyocr/torch, opencv, tesseract) are imported lazily so the
+# API, tests and MCP server can run without the OCR stack installed.
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +16,8 @@ class OCRService:
 
     def __init__(self):
         if OCRService._reader is None:
+            import easyocr
+
             logger.info("Loading EasyOCR model...")
             OCRService._reader = easyocr.Reader(['en'], gpu=False)
             logger.info("EasyOCR model loaded.")
@@ -28,7 +28,7 @@ class OCRService:
     # Public Method
     # -----------------------------
 
-    def extract_text_from_images(self, images: List[Image.Image]) -> Dict:
+    def extract_text_from_images(self, images: List) -> Dict:
         """
         Takes a list of PIL images and returns:
         {
@@ -54,7 +54,7 @@ class OCRService:
             confidences.append(conf)
 
         final_text = "\n\n".join(all_text)
-        final_confidence = float(np.mean(confidences)) if confidences else 0.0
+        final_confidence = sum(confidences) / len(confidences) if confidences else 0.0
 
         return {
             "text": final_text.strip(),
@@ -65,7 +65,7 @@ class OCRService:
     # EasyOCR
     # -----------------------------
 
-    def _run_easyocr(self, image: Image.Image):
+    def _run_easyocr(self, image):
         """
         Layout-aware EasyOCR with line grouping
         """
@@ -126,19 +126,22 @@ class OCRService:
             structured_lines.append(line_text)
 
         full_text = "\n".join(structured_lines)
-        avg_conf = float(np.mean(confs)) if confs else 0.0
+        avg_conf = sum(confs) / len(confs) if confs else 0.0
 
-        return full_text, avg_conf
+        return full_text, float(avg_conf)
 
     # -----------------------------
     # Tesseract Fallback
     # -----------------------------
 
-    def _run_tesseract(self, image: Image.Image):
+    def _run_tesseract(self, image):
         """
         Run Tesseract OCR with preprocessing.
         Returns (text, confidence approx)
         """
+        import cv2
+        import pytesseract
+
         image_np = self._pil_to_cv(image)
 
         # Preprocessing for better OCR
@@ -165,23 +168,26 @@ class OCRService:
         n_boxes = len(data['text'])
         for i in range(n_boxes):
             text = data['text'][i].strip()
-            conf = int(data['conf'][i])
+            conf = int(float(data['conf'][i]))
 
             if text and conf > 0:
                 texts.append(text)
                 confs.append(conf / 100.0)
 
         full_text = " ".join(texts)
-        avg_conf = float(np.mean(confs)) if confs else 0.0
+        avg_conf = sum(confs) / len(confs) if confs else 0.0
 
-        return full_text, avg_conf
+        return full_text, float(avg_conf)
 
     # -----------------------------
     # Utility
     # -----------------------------
 
-    def _pil_to_cv(self, image: Image.Image):
+    def _pil_to_cv(self, image):
         """
         Convert PIL Image to OpenCV format
         """
+        import cv2
+        import numpy as np
+
         return cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)

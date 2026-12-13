@@ -1,129 +1,110 @@
+"""PDF text extraction: pypdf for digital PDFs, OCR fallback for scans.
+
+Untrusted-file hardening: encrypted PDFs, too many pages and oversized pages
+(decompression-bomb style rasterisation) are rejected before any OCR runs.
+"""
 import io
 import logging
 from typing import Dict
 
 from pypdf import PdfReader
-from pdf2image import convert_from_bytes
 
-from app.services.ingestion.ocr_service import OCRService
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Upper bound on rendered pixels per page (A4 at 300 DPI is ~8.7 MP).
+MAX_PAGE_PIXELS = 40_000_000
+
+
+class IngestionError(ValueError):
+    """Client-safe error: the message may be returned to the caller."""
+
 
 class PDFHandler:
-    """
-    Handles PDF ingestion:
-    - Detects digital vs scanned PDFs
-    - Extracts text using pypdf (digital)
-    - Falls back to OCR (scanned)
-    """
+    def __init__(self, ocr_service=None):
+        self._ocr_service = ocr_service
 
-    def __init__(self):
-        self.ocr_service = OCRService()
+    @property
+    def ocr_service(self):
+        if self._ocr_service is None:
+            from app.services.ingestion.ocr_service import OCRService  # heavy, load lazily
 
-    # -----------------------------
-    # Public Entry Point
-    # -----------------------------
+            self._ocr_service = OCRService()
+        return self._ocr_service
 
     def process_pdf(self, file_bytes: bytes) -> Dict:
-        """
-        Main method to process PDF.
-
-        Returns:
-        {
-            "text": "...",
-            "confidence": float
-        }
-        """
-
-        logger.info("Starting PDF processing...")
-
-        # Step 1: Try digital extraction
-        text = self._extract_text_pypdf(file_bytes)
+        reader = self._open(file_bytes)
+        text = self._extract_text(reader)
 
         if self._is_text_meaningful(text):
-            logger.info("Digital PDF detected (using pypdf)")
-            return {
-                "text": text.strip(),
-                "confidence": 1.0  # digital = high confidence
-            }
+            logger.info("Digital PDF detected (pypdf)")
+            return {"text": text.strip(), "confidence": 1.0}
 
-        # Step 2: Fallback to OCR
-        logger.info("Scanned PDF detected (using OCR)")
+        logger.info("Scanned PDF detected (OCR)")
+        self._check_render_size(reader)
+        images = self._convert_pdf_to_images(file_bytes, len(reader.pages))
+        return self.ocr_service.extract_text_from_images(images)
 
-        images = self._convert_pdf_to_images(file_bytes)
+    # ------------------------------------------------------------------
 
-        ocr_result = self.ocr_service.extract_text_from_images(images)
-
-        return ocr_result
-
-    # -----------------------------
-    # Digital PDF Extraction
-    # -----------------------------
-
-    def _extract_text_pypdf(self, file_bytes: bytes) -> str:
-        """
-        Extract text using pypdf
-        """
+    def _open(self, file_bytes: bytes) -> PdfReader:
+        if not file_bytes.startswith(b"%PDF-"):
+            raise IngestionError("File is not a valid PDF")
         try:
             reader = PdfReader(io.BytesIO(file_bytes))
+            page_count = len(reader.pages)
+        except Exception:
+            raise IngestionError("Could not parse PDF")
+        if reader.is_encrypted:
+            raise IngestionError("Encrypted PDFs are not supported")
+        if page_count == 0:
+            raise IngestionError("PDF has no pages")
+        if page_count > settings.max_pdf_pages:
+            raise IngestionError(f"PDF exceeds the {settings.max_pdf_pages}-page limit")
+        return reader
 
-            text_parts = []
+    @staticmethod
+    def _extract_text(reader: PdfReader) -> str:
+        parts = []
+        for page_num, page in enumerate(reader.pages):
+            try:
+                parts.append(page.extract_text() or "")
+            except Exception:
+                logger.warning("Failed to extract text from page %d", page_num)
+        return "\n".join(parts)
 
-            for page_num, page in enumerate(reader.pages):
-                try:
-                    page_text = page.extract_text() or ""
-                    text_parts.append(page_text)
-                except Exception as e:
-                    logger.warning(f"Failed to extract page {page_num}: {e}")
-
-            return "\n".join(text_parts)
-
-        except Exception as e:
-            logger.error(f"pypdf extraction failed: {e}")
-            return ""
-
-    # -----------------------------
-    # Heuristic: Is this text usable?
-    # -----------------------------
-
-    def _is_text_meaningful(self, text: str) -> bool:
-        """
-        Determine if extracted text is meaningful enough to skip OCR
-        """
-        if not text:
-            return False
-
-        # Remove whitespace
-        cleaned = text.strip()
-
+    @staticmethod
+    def _is_text_meaningful(text: str) -> bool:
+        cleaned = (text or "").strip()
         if len(cleaned) < 50:
             return False
+        return sum(c.isalnum() for c in cleaned) / len(cleaned) >= 0.3
 
-        # Check for readable characters ratio
-        alpha_ratio = sum(c.isalnum() for c in cleaned) / len(cleaned)
+    @staticmethod
+    def _check_render_size(reader: PdfReader) -> None:
+        dpi = settings.ocr_dpi
+        for page in reader.pages:
+            w_in = float(page.mediabox.width) / 72
+            h_in = float(page.mediabox.height) / 72
+            if w_in * h_in * dpi * dpi > MAX_PAGE_PIXELS:
+                raise IngestionError("PDF page dimensions are too large to OCR")
 
-        if alpha_ratio < 0.3:
-            return False
+    @staticmethod
+    def _convert_pdf_to_images(file_bytes: bytes, page_count: int):
+        from pdf2image import convert_from_bytes
+        from PIL import Image
 
-        return True
-
-    # -----------------------------
-    # Convert PDF → Images
-    # -----------------------------
-
-    def _convert_pdf_to_images(self, file_bytes: bytes):
-        """
-        Convert PDF pages to images using pdf2image
-        """
+        Image.MAX_IMAGE_PIXELS = MAX_PAGE_PIXELS
         try:
-            images = convert_from_bytes(
+            return convert_from_bytes(
                 file_bytes,
-                dpi=300,  # high DPI improves OCR accuracy
-                fmt="png"
+                dpi=settings.ocr_dpi,
+                fmt="png",
+                first_page=1,
+                last_page=min(page_count, settings.max_pdf_pages),
+                timeout=settings.ocr_timeout_s,
             )
-            return images
-
-        except Exception as e:
-            logger.error(f"PDF to image conversion failed: {e}")
-            raise
+        except Exception:
+            logger.exception("PDF rasterisation failed")
+            raise IngestionError("Could not render PDF for OCR")

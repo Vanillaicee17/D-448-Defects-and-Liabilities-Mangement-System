@@ -1,165 +1,97 @@
-import base64
-import logging
-from typing import Dict, List
+"""Ingestion orchestration: PDF / email / form -> reviewed-draft defect report.
 
-from app.services.ingestion.pdf_handler import PDFHandler
-from app.services.ingestion.llm_service import LLMService
+Results are drafts only: nothing is written to the database here. A human reviews
+the extracted fields and then creates the defect via POST /defects.
+"""
+import base64
+import binascii
+import logging
+from typing import Dict, List, Optional
+
+from app.core.config import settings
+from app.schemas.ingestion import DefectExtraction, DefectReportForm, IngestionResult
+from app.services.ingestion.llm_service import LLMService, compute_confidence
+from app.services.ingestion.pdf_handler import IngestionError, PDFHandler
 
 logger = logging.getLogger(__name__)
 
 
 class IngestionOrchestrator:
-    """
-    Central orchestration layer for all ingestion types:
-    - PDF
-    - Email
-    - Form
-    """
+    def __init__(self, pdf_handler: Optional[PDFHandler] = None, llm_service: Optional[LLMService] = None):
+        self.pdf_handler = pdf_handler or PDFHandler()
+        self.llm_service = llm_service or LLMService()
 
-    def __init__(self):
-        self.pdf_handler = PDFHandler()
-        self.llm_service = LLMService()
-
-    # =========================================================
-    # PDF INGESTION
-    # =========================================================
+    # ------------------------------------------------------------------ PDF
 
     def process_pdf(self, file_bytes: bytes) -> Dict:
-        """
-        Full pipeline:
-        PDF → Text Extraction → LLM → Structured Output
-        """
-        try:
-            logger.info("Starting PDF ingestion pipeline")
+        extraction = self.pdf_handler.process_pdf(file_bytes)  # IngestionError -> 400 in the router
+        return self._extract(extraction["text"], extraction["confidence"], [])
 
-            # Step 1: Extract text (digital or OCR)
-            extraction = self.pdf_handler.process_pdf(file_bytes)
-
-            text = extraction["text"]
-            ocr_confidence = extraction["confidence"]
-
-            # Step 2: LLM extraction
-            structured = self.llm_service.extract_structured_data(text)
-
-            # Step 3: Combine confidence
-            final_confidence = self._combine_confidence(
-                ocr_confidence,
-                structured.get("confidence_score", 0.0)
-            )
-
-            structured["confidence_score"] = final_confidence
-
-            return {
-                "status": "success",
-                "confidence_score": final_confidence,
-                "extracted_fields": structured
-            }
-
-        except Exception as e:
-            logger.error(f"PDF ingestion failed: {e}")
-            return self._failure_response()
-
-    # =========================================================
-    # EMAIL INGESTION
-    # =========================================================
+    # ---------------------------------------------------------------- Email
 
     def process_email(self, subject: str, body: str, attachments: List[str]) -> Dict:
-        """
-        Email ingestion:
-        - Uses body text directly
-        - Processes PDF attachments if present
-        """
+        if len(attachments) > settings.max_email_attachments:
+            raise IngestionError(f"At most {settings.max_email_attachments} attachments are allowed")
 
-        try:
-            logger.info("Starting email ingestion pipeline")
+        parts = [f"Subject: {subject}", body]
+        confidences: list[float] = []
+        warnings: list[str] = []
 
-            combined_text = f"{subject}\n\n{body}"
+        for idx, encoded in enumerate(attachments, start=1):
+            try:
+                file_bytes = base64.b64decode(encoded, validate=True)
+            except (binascii.Error, ValueError):
+                raise IngestionError(f"Attachment {idx} is not valid base64")
+            if len(file_bytes) > settings.max_upload_bytes:
+                raise IngestionError(f"Attachment {idx} exceeds the upload size limit")
 
-            attachment_confidences = []
+            try:
+                extracted = self.pdf_handler.process_pdf(file_bytes)
+            except IngestionError as exc:
+                warnings.append(f"Attachment {idx} skipped: {exc}")
+                continue
+            parts.append(extracted["text"])
+            confidences.append(extracted["confidence"])
 
-            # Process attachments (if any)
-            for idx, encoded_file in enumerate(attachments or []):
-                try:
-                    logger.info(f"Processing attachment {idx + 1}")
+        # Email body is typed text (confidence 1.0); attachments contribute their OCR quality.
+        text_conf = (1.0 + sum(confidences)) / (1 + len(confidences))
+        return self._extract("\n\n".join(parts), text_conf, warnings)
 
-                    file_bytes = base64.b64decode(encoded_file)
+    # ----------------------------------------------------------------- Form
 
-                    extraction = self.pdf_handler.process_pdf(file_bytes)
+    def process_form(self, form: DefectReportForm) -> Dict:
+        # Already validated by the schema; no OCR/LLM involved.
+        fields = DefectExtraction.model_validate(form.model_dump())
+        return IngestionResult(
+            status="success",
+            confidence_score=1.0,
+            review_required=False,
+            extracted_fields=fields,
+        ).model_dump()
 
-                    combined_text += "\n\n" + extraction["text"]
-                    attachment_confidences.append(extraction["confidence"])
+    # ------------------------------------------------------------- helpers
 
-                except Exception as e:
-                    logger.warning(f"Attachment {idx+1} failed: {e}")
+    def _extract(self, text: str, text_confidence: float, warnings: list[str]) -> Dict:
+        outcome = self.llm_service.extract_structured_data(text)
+        warnings = warnings + outcome.warnings
 
-            # LLM extraction
-            structured = self.llm_service.extract_structured_data(
-                combined_text)
+        if not outcome.ok:
+            return IngestionResult(
+                status="failed",
+                confidence_score=0.0,
+                review_required=True,
+                extracted_fields=DefectExtraction(),
+                warnings=warnings,
+            ).model_dump()
 
-            # Confidence calculation
-            avg_attachment_conf = (
-                sum(attachment_confidences) / len(attachment_confidences)
-                if attachment_confidences else 1.0
-            )
+        dropped = sum(w.startswith("Dropped ") for w in outcome.warnings)
+        confidence = compute_confidence(text_confidence, outcome.fields, dropped)
+        review_required = confidence < settings.review_threshold or dropped > 0
 
-            final_confidence = self._combine_confidence(
-                avg_attachment_conf,
-                structured.get("confidence_score", 0.0)
-            )
-
-            structured["confidence_score"] = final_confidence
-
-            return {
-                "status": "success",
-                "confidence_score": final_confidence,
-                "extracted_fields": structured
-            }
-
-        except Exception as e:
-            logger.error(f"Email ingestion failed: {e}")
-            return self._failure_response()
-
-    # =========================================================
-    # FORM INGESTION
-    # =========================================================
-
-    def process_form(self, form_data: Dict) -> Dict:
-        """
-        Direct structured ingestion (no OCR, no LLM)
-        """
-
-        try:
-            logger.info("Processing structured form input")
-
-            # Since form is already structured, just return it
-            return {
-                "status": "success",
-                "confidence_score": 1.0,
-                "extracted_fields": form_data
-            }
-
-        except Exception as e:
-            logger.error(f"Form ingestion failed: {e}")
-            return self._failure_response()
-
-    # =========================================================
-    # CONFIDENCE COMBINATION
-    # =========================================================
-
-    def _combine_confidence(self, ocr_conf: float, llm_conf: float) -> float:
-        """
-        Final confidence calculation
-        """
-        final = (0.4 * ocr_conf) + (0.6 * llm_conf)
-        return round(final, 3)
-
-    # =========================================================
-    # FAILURE RESPONSE
-    # =========================================================
-
-    def _failure_response(self) -> Dict:
-        return {
-            "status": "failed",
-            "confidence_score": 0.0,
-            "extracted_fields": {}
-        }
+        return IngestionResult(
+            status="needs_review" if review_required else "success",
+            confidence_score=confidence,
+            review_required=review_required,
+            extracted_fields=outcome.fields,
+            warnings=warnings,
+        ).model_dump()

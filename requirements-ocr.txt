@@ -1,0 +1,7 @@
+# Heavy OCR stack for scanned PDFs (pulls in PyTorch). Not needed for tests.
+easyocr>=1.7
+pytesseract>=0.3.10
+opencv-python-headless>=4.9
+pdf2image>=1.17
+numpy>=1.26
+Pillow>=10.3

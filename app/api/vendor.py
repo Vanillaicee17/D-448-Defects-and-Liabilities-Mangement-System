@@ -1,10 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from db.dependency import get_db
-from models.vendor import Vendor
-from schemas.vendor import VendorCreate, VendorUpdate, VendorResponse
-from core.auth import required_roles
+from app.db.dependency import get_db
+from app.models.vendor import Vendor
+from app.schemas.vendor import VendorCreate, VendorUpdate, VendorResponse
+from app.core.auth import required_roles
+from app.core.roles import RoleName
 
 router = APIRouter(prefix="/vendors", tags=["Vendors"])
 
@@ -13,7 +14,7 @@ router = APIRouter(prefix="/vendors", tags=["Vendors"])
 def create_vendor(
     data: VendorCreate,
     db: Session = Depends(get_db),
-    user=Depends(required_roles(["Admin", "GuaranteeDept"]))
+    user=Depends(required_roles([RoleName.ADMIN, RoleName.GUARANTEE]))
 ):
     # ✅ email unique
     existing_email = db.query(Vendor).filter(
@@ -44,9 +45,9 @@ def create_vendor(
 @router.get("/", response_model=list[VendorResponse])
 def get_vendors(
     db: Session = Depends(get_db),
-    user=Depends(required_roles(["Admin", "GuaranteeDept", "OverseeingTeam"])),
+    user=Depends(required_roles([RoleName.ADMIN, RoleName.GUARANTEE, RoleName.OVERSEEING])),
     skip: int = Query(0, ge=0),
-    limit: int = Query(10, le=100)
+    limit: int = Query(10, ge=1, le=100)
 ):
     return db.query(Vendor).offset(skip).limit(limit).all()
 
@@ -55,7 +56,7 @@ def get_vendors(
 def get_vendor(
     vendor_id: int,
     db: Session = Depends(get_db),
-    user=Depends(required_roles(["Admin", "GuaranteeDept", "OverseeingTeam"]))
+    user=Depends(required_roles([RoleName.ADMIN, RoleName.GUARANTEE, RoleName.OVERSEEING]))
 ):
     vendor = db.query(Vendor).filter(Vendor.vendor_id == vendor_id).first()
 
@@ -70,7 +71,7 @@ def update_vendor(
     vendor_id: int,
     data: VendorUpdate,
     db: Session = Depends(get_db),
-    user=Depends(required_roles(["Admin", "GuaranteeDept"]))
+    user=Depends(required_roles([RoleName.ADMIN, RoleName.GUARANTEE]))
 ):
     vendor = db.query(Vendor).filter(Vendor.vendor_id == vendor_id).first()
 
@@ -107,7 +108,7 @@ def update_vendor(
 def delete_vendor(
     vendor_id: int,
     db: Session = Depends(get_db),
-    user=Depends(required_roles(["Admin"]))
+    user=Depends(required_roles([RoleName.ADMIN]))
 ):
     vendor = db.query(Vendor).filter(Vendor.vendor_id == vendor_id).first()
 
